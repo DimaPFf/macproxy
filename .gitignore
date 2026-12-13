@@ -1,3 +1,4 @@
 # macproxy binary and build artifacts
-macproxy
+/macproxy
 dist/
+Library/

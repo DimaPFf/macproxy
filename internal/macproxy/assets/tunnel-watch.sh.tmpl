@@ -1,0 +1,70 @@
+#!/bin/zsh
+# Сгенерирован macproxy — правки руками не сохранятся (install перезапишет).
+# Сторож туннеля: следит за SSH SOCKS5-туннелем ({{.SSHHost}} :{{.SocksPort}}),
+# пишет события в logs/watch.log, полный ssh-лог — в logs/ssh-vvv.log,
+# автоматически перезапускает туннель при падении или зависании.
+
+DIR="{{.Dir}}"
+LOG_DIR="$DIR/logs"
+mkdir -p "$LOG_DIR"
+WATCH_LOG="$LOG_DIR/watch.log"
+SSH_LOG="$LOG_DIR/ssh-vvv.log"
+SSH_HOST="{{.SSHHost}}"
+SOCKS_PORT={{.SocksPort}}
+
+ts() { date "+%Y-%m-%d %H:%M:%S"; }
+event() { echo "[$(ts)] $1" >> "$WATCH_LOG"; }
+
+start_tunnel() {
+  event "RESTART: запускаю новый туннель"
+  ssh -D $SOCKS_PORT -N -f \
+    -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=15 \
+    -o ServerAliveCountMax=3 \
+    -o TCPKeepAlive=yes \
+    -vvv -E "$SSH_LOG" \
+    "$SSH_HOST" 2>> "$WATCH_LOG"
+  sleep 1
+  if lsof -nP -iTCP:$SOCKS_PORT -sTCP:LISTEN >/dev/null 2>&1; then
+    event "RESTART: туннель поднят"
+    return 0
+  else
+    event "RESTART: ОШИБКА — туннель не поднялся"
+    return 1
+  fi
+}
+
+check_alive() {
+  # проверка живости: реальный запрос через SOCKS
+  curl -sS --max-time 8 --socks5-hostname 127.0.0.1:$SOCKS_PORT https://ifconfig.me >/dev/null 2>&1
+}
+
+fail_count=0
+
+event "WATCH: старт наблюдения"
+
+while true; do
+  if ! lsof -nP -iTCP:$SOCKS_PORT -sTCP:LISTEN >/dev/null 2>&1; then
+    event "DOWN: ssh-процесс отсутствует (порт не слушается)"
+    fail_count=0
+    start_tunnel || sleep 5
+    continue
+  fi
+
+  if check_alive; then
+    fail_count=0
+  else
+    fail_count=$((fail_count+1))
+    event "FAIL: туннель не отвечает (подряд: $fail_count)"
+    if [ "$fail_count" -ge 3 ]; then
+      ssh_pid=$(lsof -nP -iTCP:$SOCKS_PORT -sTCP:LISTEN -t | head -1)
+      event "DEAD: туннель завис, убиваю ssh PID=$ssh_pid и перезапускаю"
+      kill "$ssh_pid" 2>/dev/null
+      sleep 1
+      start_tunnel
+      fail_count=0
+    fi
+  fi
+
+  sleep 10
+done

@@ -24,12 +24,14 @@ proxy.pac  (served over http://127.0.0.1:8765/proxy.pac)
 - **tunnel watchdog** (LaunchAgent) — every 10 s sends a *real* request through
   the tunnel; 3 consecutive failures → kills the hung ssh and restarts it
   (a listener alone does not mean the tunnel works)
-- **PAC server** (LaunchAgent) — the binary itself serves the generated
-  `proxy.pac` over HTTP (no python, no external deps)
+- **PAC server + HTTP proxy** (LaunchAgent) — the binary itself serves the
+  generated `proxy.pac` over HTTP and runs a local HTTP proxy
+  (`127.0.0.1:8118`) that forwards everything into the SOCKS5 tunnel
+  (no python, no external deps)
 - **system proxy** — `networksetup -setautoproxyurl <service> <pac-url>`
 - **shell env** — optional block in `~/.zshrc` / `~/.bash_profile`:
-  `https_proxy/all_proxy=socks5h://127.0.0.1:<socks-port>` so that CLI tools
-  (curl, git, npm) also use the tunnel
+  `https_proxy/all_proxy=http://127.0.0.1:<http-port>` so that CLI tools
+  (curl, git, npm, OpenCode) also use the tunnel
 
 Everything is idempotent: re-running `install` re-renders and replaces only
 macproxy's own blocks and files. Nothing outside `~/.macproxy`,
@@ -75,7 +77,7 @@ Then: Chrome → `chrome://net-internals/#proxy` → **Re-apply settings**
 | `status` | all layers: agents, PAC, listener, real traffic, system proxy |
 | `test` | egress IP through the tunnel vs directly |
 | `start` / `stop` / `restart` | both LaunchAgents |
-| `serve` | run the PAC HTTP server in foreground |
+| `serve` | run the PAC HTTP server + HTTP→SOCKS5 proxy in foreground |
 | `print-pac` | print the generated PAC |
 | `env` | print `export https_proxy=...` lines (`eval "$(macproxy env)"`) |
 
@@ -94,6 +96,7 @@ Flags on first `install` are saved to `~/.macproxy/config` and reused later.
 | `--ssh-host` | `proxysrv` | alias in `~/.ssh/config` |
 | `--socks-port` | `1080` | local SOCKS5 port |
 | `--pac-port` | `8765` | local PAC HTTP port |
+| `--http-port` | `8118` | local HTTP proxy port (forwards into the SOCKS5 tunnel) |
 | `--service` | `Wi-Fi` | macOS network service |
 | `--ru-zones` | `ru,su,xn--p1ai` | TLDs that go DIRECT |
 | `--direct-domains` | — | extra hosts/suffixes that go DIRECT, comma-separated |
@@ -116,11 +119,26 @@ can add an env block to `~/.zshrc` (or `~/.bash_profile`), so `curl`, `git`,
 `npm` etc. use the tunnel too. Note: env vars are terminal-only and have no
 per-domain rules — *all* CLI traffic goes through the tunnel, including `.ru`.
 
+The env block points at the local **HTTP** proxy (`http://127.0.0.1:8118`),
+not at SOCKS directly: some runtimes (Bun — and therefore OpenCode) reject
+`socks5h://` in proxy env vars with `UnsupportedProxyProtocol`. The HTTP proxy
+is a dumb forwarder into the same SOCKS5 tunnel; hostnames are passed through
+CONNECT, so DNS is still resolved on the VPS side (same semantics as `socks5h`).
+
+For the OpenCode background service, set the proxy explicitly and restart it:
+
+```bash
+opencode service set env HTTPS_PROXY http://127.0.0.1:8118
+opencode service set env ALL_PROXY http://127.0.0.1:8118
+opencode service set env NO_PROXY localhost,127.0.0.1,::1
+opencode service restart
+```
+
 ## Logs
 
 - `~/.macproxy/logs/watch.log` — watchdog events (DOWN / FAIL / DEAD / RESTART)
 - `~/.macproxy/logs/ssh-vvv.log` — full ssh log (written on restarts)
-- `~/.macproxy/logs/serve.log` — PAC server
+- `~/.macproxy/logs/serve.log` — PAC server + HTTP proxy
 
 ## FAQ
 
@@ -169,7 +187,7 @@ go build -o macproxy ./cmd/macproxy
 - `status` — проверки всех слоёв: агенты, PAC, слушатель, реальный трафик, системный прокси
 - `test` — egress IP через туннель и напрямую
 - `start / stop / restart` — управление LaunchAgent'ами
-- `serve` — раздача PAC в форграунде
+- `serve` — раздача PAC + HTTP-прокси → SOCKS5 в форграунде
 - `print-pac` — напечатать сгенерированный PAC
 - `env` — напечатать export-строки для шелла
 
@@ -181,7 +199,7 @@ go build -o macproxy ./cmd/macproxy
 2. при отсутствии ключа — генерит и печатает публичный ключ для добавления на VPS;
 3. **pre-flight**: проверяет реальный ssh-доступ к VPS до установки агентов;
 4. рендерит `proxy.pac` и `tunnel-watch.sh` в `~/.macproxy/`, копирует себя в `~/.macproxy/bin/`;
-5. ставит 2 LaunchAgent'а: сторож туннеля и PAC-сервер (сам бинарь, без python);
+5. ставит 2 LaunchAgent'а: сторож туннеля и serve (PAC-сервер + HTTP-прокси, сам бинарь, без python);
 6. включает системный PAC на выбранном сетевом сервисе (`--service`, дефолт `Wi-Fi`);
 7. предлагает дописать env-блок в `~/.zshrc` / `~/.bash_profile` (CLI-тулзы);
 8. печатает итоговый статус.
@@ -197,6 +215,7 @@ go build -o macproxy ./cmd/macproxy
 | `--ssh-host` | `proxysrv` | алиас в `~/.ssh/config` |
 | `--socks-port` | `1080` | локальный SOCKS5 |
 | `--pac-port` | `8765` | HTTP-порт PAC |
+| `--http-port` | `8118` | локальный HTTP-прокси (форвардит в SOCKS5-туннель) |
 | `--service` | `Wi-Fi` | сетевой сервис macOS |
 | `--ru-zones` | `ru,su,xn--p1ai` | зоны, ходящие напрямую |
 | `--direct-domains` | — | доп. домены напрямую через запятую |
@@ -218,7 +237,13 @@ macproxy install --ssh-addr <новый-ip> --ssh-user root
 - **PAC** раздаёт сам бинарь по HTTP — Chrome не умеет читать `file://` PAC
   (молча фолбэчится в DIRECT).
 - **CLI-тулзы** PAC не читают: env-переменные из rc-файла гоняют их через
-  туннель целиком, включая `.ru` (правил для CLI нет).
+  туннель целиком, включая `.ru` (правил для CLI нет). Env указывает на
+  локальный **HTTP**-прокси (`http://127.0.0.1:8118`), а не на SOCKS напрямую:
+  Bun (а значит OpenCode) отвергает `socks5h://` в env с
+  `UnsupportedProxyProtocol`. HTTP-прокси — тупой форвард в тот же туннель;
+  имена хостов передаются через CONNECT, DNS резолвится на VPS (как `socks5h`).
+  Для фонового сервиса OpenCode: `opencode service set env HTTPS_PROXY
+  http://127.0.0.1:8118` (+ `ALL_PROXY`, `NO_PROXY`) и `opencode service restart`.
 - **Идемпотентность**: всё, что пишет macproxy, обёрнуто маркерами
   `# >>> macproxy >>>` — чужой контент не трогается, повторный install
   обновляет свои блоки на месте.
