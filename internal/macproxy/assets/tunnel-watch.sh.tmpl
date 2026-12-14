@@ -19,6 +19,7 @@ start_tunnel() {
   event "RESTART: запускаю новый туннель"
   ssh -D $SOCKS_PORT -N -f \
     -o ExitOnForwardFailure=yes \
+    -o IPQoS=none \
     -o ServerAliveInterval=15 \
     -o ServerAliveCountMax=3 \
     -o TCPKeepAlive=yes \

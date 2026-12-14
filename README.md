@@ -78,12 +78,52 @@ Then: Chrome → `chrome://net-internals/#proxy` → **Re-apply settings**
 | `test` | egress IP through the tunnel vs directly |
 | `start` / `stop` / `restart` | both LaunchAgents |
 | `serve` | run the PAC HTTP server + HTTP→SOCKS5 proxy in foreground |
+| `vpn on` / `vpn off` | switch to VPN mode (TUN intercept, sudo) / back to the PAC scheme |
+| `vpn status` | VPN-mode checks: daemon, utun, routes, DNS, egress |
+| `tun` | run the TUN engine in foreground under sudo (debug) |
 | `print-pac` | print the generated PAC |
 | `env` | print `export https_proxy=...` lines (`eval "$(macproxy env)"`) |
 
 Flags can go **before or after** the subcommand:
 `macproxy --pac-port 9000 print-pac` works the same as
 `macproxy print-pac --pac-port 9000`.
+
+## VPN mode (TUN)
+
+PAC only works for apps that respect system proxies (browsers). Telegram and
+other apps with hardcoded servers ignore it. `vpn on` intercepts **all** IPv4
+traffic at the network layer:
+
+```bash
+macproxy install --ssh-addr <VPS_IP> --ssh-user root   # once
+macproxy vpn on      # asks for sudo; installs + starts LaunchDaemon
+macproxy vpn status
+```
+
+- **Split**: permissions for `.ru`/`.su`/`.рф` and `--direct-domains` are
+  resolved directly and their IPs are dialed direct; everything else goes into
+  the same SSH SOCKS5 tunnel to the VPS. Hardcoded IPs (e.g. Telegram DC) go
+  through the tunnel.
+- **DNS**: system DNS is temporarily set to the local `198.18.0.1`, where
+  macproxy's own forwarder listens (UDP+TCP 53). RU zones are resolved by the
+  local ISP resolver, the rest via DNS-over-TCP through the tunnel. Original
+  DNS is saved to `~/.macproxy/vpn-state.json` and restored by `vpn off`.
+- **Transport** is unchanged: the ssh tunnel stays a regular user LaunchAgent
+  with its watchdog. The TUN engine runs as root LaunchDaemon
+  (`com.<user>.macproxy.tun`), starts at boot and survives Wi-Fi switches.
+- `vpn off` stops the daemon, restores routes and DNS and turns the system PAC
+  back on. `uninstall` does `vpn off` first.
+- While VPN mode is active, the serve agent and shell env keep running; system
+  PAC is disabled.
+
+Limitations (v1):
+
+- IPv4 only; IPv6 is not intercepted and stays direct.
+- Non-DNS UDP (QUIC etc.) is attempted directly, so foreign QUIC fails and
+  browsers fall back to TCP through the tunnel.
+- Hardcoded RU IPs of some apps go through the tunnel (domain rules only).
+- `-.ru` domain hosted abroad goes direct, and vice versa.
+- `vpn on/off` needs sudo; do not use together with a corporate VPN.
 
 ## Configuration
 
@@ -139,6 +179,7 @@ opencode service restart
 - `~/.macproxy/logs/watch.log` — watchdog events (DOWN / FAIL / DEAD / RESTART)
 - `~/.macproxy/logs/ssh-vvv.log` — full ssh log (written on restarts)
 - `~/.macproxy/logs/serve.log` — PAC server + HTTP proxy
+- `~/.macproxy/logs/tun.log` — VPN-mode TUN engine (daemon)
 
 ## FAQ
 
@@ -159,7 +200,7 @@ a *real* request through the tunnel, so a hung (dead-traffic) ssh is caught too.
 ## Uninstall
 
 ```bash
-macproxy uninstall            # agents, ssh process, system proxy, env block
+macproxy uninstall            # vpn off, then agents, ssh process, system proxy, env block
 macproxy uninstall --purge    # + remove ~/.macproxy and the ~/.ssh/config block
 ```
 
@@ -188,10 +229,50 @@ go build -o macproxy ./cmd/macproxy
 - `test` — egress IP через туннель и напрямую
 - `start / stop / restart` — управление LaunchAgent'ами
 - `serve` — раздача PAC + HTTP-прокси → SOCKS5 в форграунде
+- `vpn on` / `vpn off` — переключить VPN-режим (TUN-перехват, sudo) / вернуть PAC-схему
+- `vpn status` — проверки VPN-режима: демон, utun, маршруты, DNS, egress
+- `tun` — foreground TUN-движок под sudo (отладка)
 - `print-pac` — напечатать сгенерированный PAC
 - `env` — напечатать export-строки для шелла
 
 Флаги можно писать и до, и после подкоманды.
+
+## VPN-режим (TUN)
+
+PAC работает только в приложениях, которые его уважают (браузеры). Telegram и
+другие приложения с захардкоженными серверами его игнорируют. `vpn on`
+перехватывает **весь** IPv4-трафик на сетевом уровне:
+
+```bash
+macproxy install --ssh-addr <IP_VPS> --ssh-user root   # один раз
+macproxy vpn on      # спросит sudo; ставит и запускает LaunchDaemon
+macproxy vpn status
+```
+
+- **Сплит**: домены `.ru`/`.su`/`.рф` и `--direct-domains` резолвятся напрямую,
+  их IP идут напрямую; остальное — в тот же SSH SOCKS5-туннель на VPS.
+  Захардкоженные IP (например, DC Telegram) идут через туннель.
+- **DNS**: системный DNS временно ставится в локальный `198.18.0.1`, где
+  слушает собственный форвардер macproxy (UDP+TCP 53). RU-зоны резолвятся
+  местным резолвером провайдера, остальное — DNS-over-TCP через туннель.
+  Исходный DNS сохраняется в `~/.macproxy/vpn-state.json` и возвращается в
+  `vpn off`.
+- **Транспорт** прежний: ssh-туннель остаётся пользовательским LaunchAgent
+  со сторожем. TUN-движок — root LaunchDaemon (`com.<user>.macproxy.tun`),
+  стартует при загрузке, переживает смену Wi-Fi.
+- `vpn off` останавливает демон, возвращает маршруты и DNS и снова включает
+  системный PAC. `uninstall` сначала делает `vpn off`.
+- Пока VPN-режим активен, агент serve и env-блок шелла продолжают работать;
+  системный PAC выключен.
+
+Ограничения v1:
+
+- только IPv4; IPv6 не перехватывается и идёт напрямую;
+- не-DNS UDP (QUIC и т.п.) пробует идти напрямую: зарубежный QUIC не
+  проходит, браузеры переходят на TCP через туннель;
+- захардкоженные RU-IP приложений идут через туннель (правила доменные);
+- `.ru`-домен на зарубежном хостинге идёт напрямую и наоборот;
+- `vpn on/off` нужен sudo; не использовать вместе с корпоративным VPN.
 
 ## Что делает install
 

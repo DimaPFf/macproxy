@@ -73,6 +73,26 @@ func TestBlockUpsertRemove(t *testing.T) {
 	}
 }
 
+func TestDirectVerdict(t *testing.T) {
+	cases := []struct {
+		name string
+		ip   string
+		vps  string
+		vpn  bool
+		want string
+	}{
+		{"pac-режим", "195.170.200.111", "149.33.55.127", false, "egress IP 195.170.200.111"},
+		{"vpn совпал", "149.33.55.127", "149.33.55.127", true, "egress IP 149.33.55.127  ✓ совпадает с VPS"},
+		{"vpn не совпал", "195.170.200.111", "149.33.55.127", true, "egress IP 195.170.200.111  ✗ ожидался 149.33.55.127"},
+		{"vpn без vps", "149.33.55.127", "", true, "egress IP 149.33.55.127"},
+	}
+	for _, c := range cases {
+		if got := directVerdict(c.ip, c.vps, c.vpn); got != c.want {
+			t.Errorf("%s: got %q want %q", c.name, got, c.want)
+		}
+	}
+}
+
 func TestPreservesForeignContent(t *testing.T) {
 	dir := t.TempDir()
 	path := dir + "/rc"

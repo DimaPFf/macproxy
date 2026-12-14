@@ -6,6 +6,8 @@
 //	test      — tunnel IP vs direct IP
 //	start/stop/restart
 //	serve     — serves the generated proxy.pac over HTTP + HTTP proxy → SOCKS tunnel
+//	vpn on|off|status — TUN-режим через LaunchDaemon (root), отключение/возврат PAC
+//	tun       — foreground TUN-движок под sudo (отладка)
 //	print-pac — prints the generated PAC
 //	env       — prints `export https_proxy=...` for the shell (CLI utilities)
 package main
@@ -29,7 +31,9 @@ func usage() {
   status
   test
   start | stop | restart
+  vpn on | vpn off | vpn status — VPN-режим (TUN поверх SSH, LaunchDaemon, нужен sudo)
   serve
+  tun         — foreground TUN-движок под sudo (VPN-режим: сплит ru/не-ru, свой DNS)
   print-pac
   env         — напечатать export-строки для шелла (eval "$(macproxy env)")
 
@@ -41,8 +45,8 @@ func usage() {
 
 var knownCmds = map[string]bool{
 	"install": true, "uninstall": true, "status": true, "test": true,
-	"start": true, "stop": true, "restart": true, "serve": true,
-	"print-pac": true, "env": true, "help": true,
+	"start": true, "stop": true, "restart": true, "serve": true, "tun": true,
+	"print-pac": true, "env": true, "help": true, "vpn": true,
 }
 
 // subcommand — ищет подкоманду в любом месте (флаги можно писать и до неё).
@@ -65,6 +69,17 @@ func main() {
 	for _, a := range os.Args[1:] {
 		if a != cmd {
 			rest = append(rest, a)
+		}
+	}
+	if cmd == "vpn" {
+		// действие (on/off/status) переносим в конец, чтобы флаги разбирались до него
+		for i := 2; i < len(rest); i++ {
+			if rest[i] == "on" || rest[i] == "off" || rest[i] == "status" {
+				action := rest[i]
+				rest = append(rest[:i], rest[i+1:]...)
+				rest = append(rest, action)
+				break
+			}
 		}
 	}
 	os.Args = rest
@@ -120,6 +135,23 @@ func main() {
 	case "restart":
 		must(fs.Parse(os.Args[2:]))
 		dieIf(macproxy.Restart(cfg))
+	case "vpn":
+		must(fs.Parse(os.Args[2:]))
+		switch fs.Arg(0) {
+		case "on":
+			dieIf(macproxy.VPNOn(cfg))
+		case "off":
+			dieIf(macproxy.VPNOff(cfg))
+		case "status":
+			if err := macproxy.VPNStatus(cfg); err != nil {
+				os.Exit(1)
+			}
+		default:
+			die(fmt.Errorf("используй: macproxy vpn on|off|status"))
+		}
+	case "tun":
+		must(fs.Parse(os.Args[2:]))
+		dieIf(macproxy.RunTun(cfg))
 	case "serve":
 		must(fs.Parse(os.Args[2:]))
 		dieIf(macproxy.Serve(cfg))

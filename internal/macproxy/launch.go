@@ -28,8 +28,8 @@ func sanitizeUser() string {
 	return name
 }
 
-func labelWatch() string  { return "com." + sanitizeUser() + ".macproxy.tunnel-watch" }
-func labelServe() string  { return "com." + sanitizeUser() + ".macproxy.serve" }
+func labelWatch() string   { return "com." + sanitizeUser() + ".macproxy.tunnel-watch" }
+func labelServe() string   { return "com." + sanitizeUser() + ".macproxy.serve" }
 func launchAgents() string { return "Library/LaunchAgents" }
 
 func plistWatchPath(cfg *Config) string {
@@ -187,6 +187,9 @@ func pacServed(port int) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
+// copySelf — атомарная замена бинаря (tmp + rename). Перезапись существующего
+// файла на месте, пока он запущен/подписан ad-hoc, на macOS 26 даёт
+// SIGKILL (Code Signature Invalid) при следующем запуске — новый inode решает.
 func copySelf(dst string) error {
 	src, err := os.Executable()
 	if err != nil {
@@ -199,5 +202,9 @@ func copySelf(dst string) error {
 	if err != nil {
 		return err
 	}
-	return WriteFilePerm(dst, data, 0o755)
+	tmp := dst + ".tmp"
+	if err := WriteFilePerm(tmp, data, 0o755); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dst)
 }

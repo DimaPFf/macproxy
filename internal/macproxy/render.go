@@ -4,6 +4,7 @@ import (
 	"embed"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"text/template"
 )
@@ -57,6 +58,15 @@ func RenderWatch(cfg *Config) (string, error) {
 		return "", err
 	}
 	return sb.String(), nil
+}
+
+// RenderDaemonPlist — LaunchDaemon (root) для `macproxy tun --dir <dir>`.
+func RenderDaemonPlist(cfg *Config) (string, error) {
+	bin := filepath.Join(cfg.Dir, "bin", "macproxy")
+	logPath := filepath.Join(cfg.Dir, "logs", "tun.log")
+	return plistXML(labelTun(),
+		[]string{bin, "tun", "--dir", cfg.Dir},
+		logPath, logPath), nil
 }
 
 // ZonesRegex: "ru,su,xn--p1ai" → `\.(ru|su|xn--p1ai)`.

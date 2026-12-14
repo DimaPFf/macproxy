@@ -40,7 +40,7 @@ func Install(cfg *Config, genKey, yes, noEnv bool) error {
 		return err
 	}
 	if pub == "" {
-		if !genKey && !yes && !confirm("SSH-ключа нет — сгенерировать " + KeyPath() + "?") {
+		if !genKey && !yes && !confirm("SSH-ключа нет — сгенерировать "+KeyPath()+"?") {
 			return fmt.Errorf("нужен ssh-ключ: сделай ssh-keygen сам или повтори install с --gen-key")
 		}
 		pub, created, err = EnsureKey(true)
@@ -106,11 +106,14 @@ func Install(cfg *Config, genKey, yes, noEnv bool) error {
 		fmt.Printf("▸ LaunchAgent: %s\n", filepath.Base(path))
 	}
 
-	// 7. системный PAC
-	if err := setAutoProxy(cfg.Service, fmt.Sprintf("http://127.0.0.1:%d/proxy.pac", cfg.PACPort)); err != nil {
+	// 7. системный PAC (в активном VPN-режиме не включаем — PAC выключен до vpn off)
+	if vpnActive(cfg.Dir) {
+		fmt.Printf("▸ VPN-режим активен — системный PAC не включаю (вернёт vpn off)\n")
+	} else if err := setAutoProxy(cfg.Service, pacURL(cfg)); err != nil {
 		return err
+	} else {
+		fmt.Printf("▸ системный PAC (%s): %s\n", cfg.Service, pacURL(cfg))
 	}
-	fmt.Printf("▸ системный PAC (%s): http://127.0.0.1:%d/proxy.pac\n", cfg.Service, cfg.PACPort)
 
 	// 8. env для шелла
 	if !noEnv {
@@ -164,6 +167,12 @@ func indent(s, pad string) string {
 
 // Uninstall — полный rollback.
 func Uninstall(cfg *Config, yes, purge bool) error {
+	// Сначала выключаем VPN-режим (снять демон, вернуть маршруты/DNS/PAC).
+	if st, _ := loadVPNState(cfg.Dir); (st != nil && st.Active) || fileExists(daemonPlistPath()) {
+		if err := VPNOff(cfg); err != nil {
+			fmt.Printf("⚠ vpn off: %v\n", err)
+		}
+	}
 	for _, p := range []string{plistWatchPath(cfg), plistServePath(cfg)} {
 		_ = launchctlUnload(p)
 		_ = os.Remove(p)
@@ -206,16 +215,14 @@ func Status(cfg *Config) error {
 		fmt.Printf("  %s %-28s %s\n", mark, name, detail)
 	}
 
-	fmt.Println("Статус macproxy:")
-	check("LaunchAgent tunnel-watch", launchctlLoaded(labelWatch()), labelWatch())
-	check("LaunchAgent serve", launchctlLoaded(labelServe()), labelServe())
-	if pac, err := pacServed(cfg.PACPort); err == nil && pac != "" {
-		check("PAC раздаётся", true, fmt.Sprintf("http://127.0.0.1:%d/proxy.pac", cfg.PACPort))
+	vpn := vpnActive(cfg.Dir)
+	if vpn {
+		fmt.Println("Статус macproxy: режим VPN (TUN)")
 	} else {
-		check("PAC раздаётся", false, "нет ответа")
+		fmt.Println("Статус macproxy: режим PAC")
 	}
+	check("LaunchAgent tunnel-watch", launchctlLoaded(labelWatch()), labelWatch())
 	check("туннель слушает", len(listeners(cfg.SocksPort)) > 0, fmt.Sprintf("127.0.0.1:%d", cfg.SocksPort))
-	check("HTTP-прокси слушает", len(listeners(cfg.HTTPPort)) > 0, fmt.Sprintf("127.0.0.1:%d", cfg.HTTPPort))
 	if ip, err := socksCheck(cfg.SocksPort); err == nil {
 		expect := ""
 		if cfg.SSHAddr != "" && ip != cfg.SSHAddr {
@@ -225,19 +232,57 @@ func Status(cfg *Config) error {
 	} else {
 		check("трафик через туннель", false, "нет ответа")
 	}
-	check("системный PAC", strings.Contains(autoProxyURL(), fmt.Sprintf(":%d", cfg.PACPort)), autoProxyURL())
+
+	if vpn {
+		if err := VPNStatus(cfg); err != nil {
+			fails++
+		}
+	} else {
+		check("LaunchAgent serve", launchctlLoaded(labelServe()), labelServe())
+		if pac, err := pacServed(cfg.PACPort); err == nil && pac != "" {
+			check("PAC раздаётся", true, fmt.Sprintf("http://127.0.0.1:%d/proxy.pac", cfg.PACPort))
+		} else {
+			check("PAC раздаётся", false, "нет ответа")
+		}
+		check("HTTP-прокси слушает", len(listeners(cfg.HTTPPort)) > 0, fmt.Sprintf("127.0.0.1:%d", cfg.HTTPPort))
+		check("системный PAC", strings.Contains(autoProxyURL(), fmt.Sprintf(":%d", cfg.PACPort)), autoProxyURL())
+	}
 
 	if fails > 0 {
 		fmt.Printf("\n%d проверок провалено. Логи: %s/logs/\n", fails, cfg.Dir)
 		return fmt.Errorf("статус не чист")
 	}
-	fmt.Println("\nВсё работает. Chrome: chrome://net-internals/#proxy → Re-apply settings; Safari: перезапуск.")
+	if vpn {
+		fmt.Println("\nVPN-режим работает.")
+	} else {
+		fmt.Println("\nВсё работает. Chrome: chrome://net-internals/#proxy → Re-apply settings; Safari: перезапуск.")
+	}
 	return nil
+}
+
+// directVerdict — как показать egress IP в тесте: в VPN-режиме трафик без
+// прокси-переменных идёт через TUN и должен совпадать с IP VPS.
+func directVerdict(ip, vps string, vpn bool) string {
+	if !vpn {
+		return "egress IP " + ip
+	}
+	if vps == "" {
+		return "egress IP " + ip
+	}
+	if ip == vps {
+		return "egress IP " + ip + "  ✓ совпадает с VPS"
+	}
+	return fmt.Sprintf("egress IP %s  ✗ ожидался %s", ip, vps)
 }
 
 // Test — туннель vs напрямую.
 func Test(cfg *Config) error {
-	fmt.Println("Тест маршрутизации:")
+	vpn := vpnActive(cfg.Dir)
+	if vpn {
+		fmt.Println("Тест маршрутизации (VPN-режим):")
+	} else {
+		fmt.Println("Тест маршрутизации:")
+	}
 	if ip, err := socksCheck(cfg.SocksPort); err == nil {
 		fmt.Printf("  через туннель (SOCKS %d): egress IP %s", cfg.SocksPort, ip)
 		if cfg.SSHAddr != "" {
@@ -251,16 +296,30 @@ func Test(cfg *Config) error {
 	} else {
 		return err
 	}
-	if ip, err := httpProxyCheck(cfg.HTTPPort); err == nil {
-		fmt.Printf("  через HTTP-прокси (%d): egress IP %s\n", cfg.HTTPPort, ip)
+	if vpn {
+		fmt.Printf("  системный DNS: %s → %s ", cfg.Service, tunLocalAddr)
+		if systemDNSUses(cfg.Service, tunLocalAddr) {
+			fmt.Println("✓")
+		} else {
+			fmt.Println("✗ (ожидался локальный DNS-форвардер)")
+		}
+		ip, err := directCheck()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("  через TUN (curl без прокси): %s\n", directVerdict(ip, vpsIP(cfg), true))
 	} else {
-		fmt.Printf("  ✗ HTTP-прокси (%d): %v\n", cfg.HTTPPort, err)
+		if ip, err := httpProxyCheck(cfg.HTTPPort); err == nil {
+			fmt.Printf("  через HTTP-прокси (%d): egress IP %s\n", cfg.HTTPPort, ip)
+		} else {
+			fmt.Printf("  ✗ HTTP-прокси (%d): %v\n", cfg.HTTPPort, err)
+		}
+		ip, err := directCheck()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("  напрямую (.ru и прочее DIRECT): %s\n", directVerdict(ip, "", false))
 	}
-	ip, err := directCheck()
-	if err != nil {
-		return err
-	}
-	fmt.Printf("  напрямую (.ru и прочее DIRECT): egress IP %s\n", ip)
 
 	out, err := run("curl", "--noproxy", "*", "-sS", "-o", os.DevNull, "-w", "%{http_code}", "--max-time", "10", "https://ya.ru")
 	if err != nil {
@@ -302,6 +361,11 @@ func Restart(cfg *Config) error {
 	}
 	time.Sleep(time.Second)
 	return Start(cfg)
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 func confirm(q string) bool {
