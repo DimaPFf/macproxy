@@ -64,6 +64,86 @@ func TestDirectResolverChain(t *testing.T) {
 	}
 }
 
+// TestLookupDomain — кэш «IP → домен»: запись из A/AAAA-ответов, нормализация,
+// TTL-границы, дефолт при отсутствии TTL, истечение.
+func TestLookupDomain(t *testing.T) {
+	cfg := DefaultConfig()
+	f := newDNSForwarder(cfg, newDirectIPTable(), []string{"192.168.3.1"})
+	f.queryTunnel = func(req *dns.Msg, server string) (*dns.Msg, error) {
+		resp := new(dns.Msg)
+		resp.SetReply(req)
+		resp.Answer = []dns.RR{
+			&dns.A{
+				Hdr: dns.RR_Header{Name: "WWW.Example.COM.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 30},
+				A:   net.ParseIP("93.184.216.34"),
+			},
+			&dns.AAAA{
+				Hdr:  dns.RR_Header{Name: "www.example.com.", Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 0}, // без TTL → дефолт 300с
+				AAAA: net.ParseIP("2606:2800:220:1:248:1893:25c8:1946"),
+			},
+		}
+		return resp, nil
+	}
+
+	req := new(dns.Msg)
+	req.SetQuestion("WWW.Example.COM.", dns.TypeA)
+	f.resolve(req)
+	// нормализация: lowercase, без точки; до DNS-ответа — пусто
+	if got := f.LookupDomain("93.184.216.34"); got != "www.example.com" {
+		t.Fatalf("LookupDomain = %q, хочу www.example.com", got)
+	}
+	if got := f.LookupDomain("2606:2800:220:1:248:1893:25c8:1946"); got != "www.example.com" {
+		t.Fatalf("LookupDomain(AAAA) = %q, хочу www.example.com", got)
+	}
+	if got := f.LookupDomain("8.8.8.8"); got != "" {
+		t.Fatalf("неизвестный IP: %q, хочу пусто", got)
+	}
+
+	// TTL 30с клампится в минимум 10с (30 > 10 — без изменений), проверим дефолт для Ttl=0
+	f.mu.Lock()
+	expAAAA := f.domains["2606:2800:220:1:248:1893:25c8:1946"].expiry
+	f.mu.Unlock()
+	if d := time.Until(expAAAA); d < 295*time.Second || d > 300*time.Second {
+		t.Fatalf("TTL без значения = %v, хочу ~300s", d)
+	}
+
+	// истёкшая запись → пусто
+	f.mu.Lock()
+	e := f.domains["93.184.216.34"]
+	e.expiry = time.Now().Add(-time.Second)
+	f.domains["93.184.216.34"] = e
+	f.mu.Unlock()
+	if got := f.LookupDomain("93.184.216.34"); got != "" {
+		t.Fatalf("истёкший домен: %q, хочу пусто", got)
+	}
+}
+
+// TestLearnDomainsTTLClamp — границы TTL кэша доменов (10с … 24ч).
+func TestLearnDomainsTTLClamp(t *testing.T) {
+	cfg := DefaultConfig()
+	f := newDNSForwarder(cfg, newDirectIPTable(), []string{"192.168.3.1"})
+	f.queryTunnel = func(req *dns.Msg, _ string) (*dns.Msg, error) {
+		resp := new(dns.Msg)
+		resp.SetReply(req)
+		resp.Answer = []dns.RR{
+			&dns.A{Hdr: dns.RR_Header{Name: "tiny.example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 1}, A: net.ParseIP("1.1.1.1")},
+			&dns.A{Hdr: dns.RR_Header{Name: "huge.example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 200000}, A: net.ParseIP("2.2.2.2")},
+		}
+		return resp, nil
+	}
+	req := new(dns.Msg)
+	req.SetQuestion("tiny.example.com.", dns.TypeA)
+	f.resolve(req)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if d := time.Until(f.domains["1.1.1.1"].expiry); d < domainTTLMin-time.Second || d > domainTTLMin+time.Second {
+		t.Fatalf("TTL 1с не поднят до минимума: %v", d)
+	}
+	if d := time.Until(f.domains["2.2.2.2"].expiry); d < domainTTLMax-time.Minute || d > domainTTLMax+time.Minute {
+		t.Fatalf("TTL 200000с не срезан до максимума: %v", d)
+	}
+}
+
 func TestMinMsgTTL(t *testing.T) {
 	m := new(dns.Msg)
 	m.Answer = []dns.RR{

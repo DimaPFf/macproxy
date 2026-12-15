@@ -56,12 +56,23 @@ func RunTun(cfg *Config) error {
 
 	table := newDirectIPTable()
 	fwd := newDNSForwarder(cfg, table, resolvers)
+	flows := newFlowRegistry()
 	sp := &splitProxy{
 		socksAddr: fmt.Sprintf("127.0.0.1:%d", cfg.SocksPort),
 		fwd:       fwd,
 		direct:    table,
+		flows:     flows,
 	}
 	registerSplitProxy(sp)
+	// API мониторинга на 127.0.0.1:8766 (токен ~/.macproxy/ui-token):
+	// ошибки запуска логируются и движок продолжает работать
+	startMonitorAPI(cfg, monitorOptions{
+		port:     monitorPortTun,
+		mode:     monitorModeTun,
+		coverage: coverageAll,
+		reg:      flows,
+		lookup:   fwd.LookupDomain,
+	})
 
 	before := ifaceNames()
 	engine.Insert(&engine.Key{

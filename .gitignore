@@ -1,4 +1,12 @@
 # macproxy binary and build artifacts
 /macproxy
-dist/
+/dist/
 Library/
+
+# node (frontend sources in web/)
+web/node_modules/
+
+# собранный фронтенд: в git остаётся только placeholder index.html,
+# чтобы `go build` работал без npm; `npm run build` перезаписывает его
+internal/macproxy/webui/dist/*
+!internal/macproxy/webui/dist/index.html

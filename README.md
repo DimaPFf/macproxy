@@ -42,7 +42,9 @@ and only between `# >>> macproxy >>>` markers.
 
 ## Quick start
 
-Requires macOS and Go (or grab a binary from Releases).
+Requires macOS and Go — or grab a binary from Releases (binaries from
+Releases are ready to use; building from source also needs Node.js 20+ for
+the frontend, `make build` compiles it automatically).
 
 ```bash
 go build -o macproxy ./cmd/macproxy        # or: make build
@@ -81,6 +83,8 @@ Then: Chrome → `chrome://net-internals/#proxy` → **Re-apply settings**
 | `vpn on` / `vpn off` | switch to VPN mode (TUN intercept, sudo) / back to the PAC scheme |
 | `vpn status` | VPN-mode checks: daemon, utun, routes, DNS, egress |
 | `tun` | run the TUN engine in foreground under sudo (debug) |
+| `ui [--no-open]` | open the traffic monitor in a browser (`--no-open`: just print the URL) |
+| `flows` | print active connections of the running engine as a text table |
 | `print-pac` | print the generated PAC |
 | `env` | print `export https_proxy=...` lines (`eval "$(macproxy env)"`) |
 
@@ -124,6 +128,43 @@ Limitations (v1):
 - Hardcoded RU IPs of some apps go through the tunnel (domain rules only).
 - `-.ru` domain hosted abroad goes direct, and vice versa.
 - `vpn on/off` needs sudo; do not use together with a corporate VPN.
+
+## Traffic monitor
+
+`macproxy` shows the active network connections of the running engine in real
+time: **application** (name + icon), **domain** (when known), **address**
+(`ip:port`), **route** (`DIRECT` / `TUNNEL` badge), **traffic** (↑ sent /
+↓ received) and **duration**. See [docs/monitor-guide.md](docs/monitor-guide.md)
+for the step-by-step usage guide.
+
+- `macproxy ui` — picks the running engine and opens the built-in web monitor
+  in a browser (`--no-open` just prints the URL). The token is passed in the
+  URL; it is read from `~/.macproxy/ui-token` (created automatically on the
+  first engine start, permissions `0600`).
+- `macproxy flows` — the same data as a text table in the terminal, including
+  a short "recently closed" list.
+
+The monitor API lives inside the running engine and listens on `127.0.0.1`
+only: port `8766` for the TUN engine (VPN mode), port `8767` for `serve`
+(PAC mode). Everything except `/api/health` and the static page requires the
+token; connection content is never inspected — metadata only.
+
+What each mode sees, honestly:
+
+- **VPN mode (TUN)** — all IPv4: TCP connections and direct UDP. This is the
+  full picture (browser + GUI apps + CLI).
+- **PAC mode** — only traffic that goes through the local HTTP proxy
+  (`http://127.0.0.1:8118`), i.e. CLI tools with the env block. Browser
+  traffic by PAC (browsers talk to SOCKS5 directly) is **not** visible; use
+  `vpn on` for that.
+- **Domain** can be unknown (a dash): apps with hardcoded IPs (e.g. Telegram
+  DCs) don't touch DNS, and the cache only knows what macproxy's DNS forwarder
+  resolved itself.
+- **Application** can be unknown: UDP flows and short-lived connections can
+  escape the `lsof` snapshot.
+- **History** is kept in memory only (last 200 closed flows, 5 minutes) and
+  is lost when the engine restarts.
+- IPv6 and ICMP are not shown.
 
 ## Configuration
 
@@ -181,6 +222,10 @@ opencode service restart
 - `~/.macproxy/logs/serve.log` — PAC server + HTTP proxy
 - `~/.macproxy/logs/tun.log` — VPN-mode TUN engine (daemon)
 
+Besides logs, `~/.macproxy` holds runtime state: `vpn-state.json` (DNS/routes
+in VPN mode), `ui-token` (monitor API token, `0600`) and `icons/` (app icons
+cached for the monitor). `uninstall --purge` removes the whole directory.
+
 ## FAQ
 
 **Chrome silently ignores the PAC?** PAC must be served over HTTP
@@ -218,6 +263,10 @@ go build -o macproxy ./cmd/macproxy
 ./macproxy install --ssh-addr <IP_VPS> --ssh-user root
 ```
 
+Нужны macOS и Go — или бинарь из Releases (готов к использованию как есть;
+при сборке из исходников дополнительно нужен Node.js 20+ для фронтенда —
+`make build` собирает его автоматически).
+
 Дальше Chrome → `chrome://net-internals/#proxy` → «Re-apply settings»
 (Safari — полностью перезапустить).
 
@@ -232,6 +281,8 @@ go build -o macproxy ./cmd/macproxy
 - `vpn on` / `vpn off` — переключить VPN-режим (TUN-перехват, sudo) / вернуть PAC-схему
 - `vpn status` — проверки VPN-режима: демон, utun, маршруты, DNS, egress
 - `tun` — foreground TUN-движок под sudo (отладка)
+- `ui [--no-open]` — открыть веб-мониторинг трафика в браузере (`--no-open`: только напечатать URL)
+- `flows` — таблица активных соединений работающего движка в терминале
 - `print-pac` — напечатать сгенерированный PAC
 - `env` — напечатать export-строки для шелла
 
@@ -273,6 +324,43 @@ macproxy vpn status
 - захардкоженные RU-IP приложений идут через туннель (правила доменные);
 - `.ru`-домен на зарубежном хостинге идёт напрямую и наоборот;
 - `vpn on/off` нужен sudo; не использовать вместе с корпоративным VPN.
+
+## Мониторинг трафика
+
+`macproxy` показывает активные сетевые соединения работающего движка в
+реальном времени: **приложение** (имя + иконка), **домен** (когда известен),
+**адрес** (`ip:port`), **маршрут** (бейдж `DIRECT` / `TUNNEL`), **трафик**
+(↑ отправлено / ↓ получено) и **длительность**. Пошаговое руководство —
+в [docs/monitor-guide.md](docs/monitor-guide.md).
+
+- `macproxy ui` — находит запущенный движок и открывает встроенный
+  веб-мониторинг в браузере (`--no-open` просто печатает URL). Токен
+  передаётся в URL; он читается из `~/.macproxy/ui-token` (создаётся
+  автоматически при первом старте движка, права `0600`).
+- `macproxy flows` — те же данные текстовой таблицей в терминале, включая
+  короткий список «недавно закрытых».
+
+API мониторинга живёт внутри движка и слушает только `127.0.0.1`: порт
+`8766` — TUN-движок (VPN-режим), порт `8767` — `serve` (PAC-режим). Всё,
+кроме `/api/health` и статической страницы, требует токен; содержимое
+соединений не инспектируется — только метаданные.
+
+Честные ограничения того, что видно:
+
+- **VPN-режим (TUN)** — весь IPv4: TCP-соединения и direct-UDP. Это полная
+  картина (браузер + GUI-приложения + CLI).
+- **PAC-режим** — только трафик через локальный HTTP-прокси
+  (`http://127.0.0.1:8118`), то есть CLI-инструменты с env-блоком.
+  Браузерный трафик по PAC (браузеры ходят в SOCKS5 напрямую) **не виден**;
+  для него нужен `vpn on`.
+- **Домен** может быть неизвестен (прочерк): приложения с захардкоженными IP
+  (например, DC Telegram) DNS не трогают, а в кэше есть только то, что
+  собственный DNS-форвардер macproxy резолвил сам.
+- **Приложение** может не определиться: UDP-потоки и короткоживущие
+  соединения могут проскочить между снимками `lsof`.
+- **История** держится только в памяти (последние 200 закрытых потоков,
+  5 минут) и теряется при перезапуске движка.
+- IPv6 и ICMP не показываются.
 
 ## Что делает install
 
@@ -328,6 +416,11 @@ macproxy install --ssh-addr <новый-ip> --ssh-user root
 - **Идемпотентность**: всё, что пишет macproxy, обёрнуто маркерами
   `# >>> macproxy >>>` — чужой контент не трогается, повторный install
   обновляет свои блоки на месте.
+
+В `~/.macproxy`, кроме логов, лежит runtime-состояние: `vpn-state.json`
+(DNS/маршруты VPN-режима), `ui-token` (токен API мониторинга, `0600`) и
+`icons/` (кэш иконок приложений для мониторинга). `uninstall --purge`
+удаляет каталог целиком.
 
 ## Откат
 

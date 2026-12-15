@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -98,8 +100,11 @@ func dialSOCKS5(socksAddr, host string, port int) (net.Conn, error) {
 }
 
 // httpProxy — обработчик HTTP-прокси: CONNECT и absolute-form, всё через SOCKS5.
+// flows — реестр мониторинга (nil → без учёта потоков): домен известен из
+// CONNECT/запроса, маршрут всегда tunnel (спека: docs/monitor-spec.md, шаг 4).
 type httpProxy struct {
 	socksAddr string
+	flows     *FlowRegistry
 }
 
 func (p *httpProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -124,6 +129,32 @@ func splitHostPort(hostport string, defaultPort int) (string, int, error) {
 	return host, port, nil
 }
 
+// isLoopbackHost — служебные/локальные цели (health, PAC и т.п.) в реестр
+// не попадают.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+// srcPortFromRemoteAddr — локальный порт клиента (для lsof-резолвера);
+// не разобрались — 0 (приложение останется неизвестным, без падений).
+func srcPortFromRemoteAddr(remoteAddr string) int {
+	_, portStr, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return 0
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return 0
+	}
+	return port
+}
+
 func (p *httpProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	host, port, err := splitHostPort(r.Host, 443)
 	if err != nil {
@@ -132,8 +163,21 @@ func (p *httpProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	up, err := dialSOCKS5(p.socksAddr, host, port)
 	if err != nil {
+		// dial не удался — поток не регистрируем
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
+	}
+	// учёт потока: домен из CONNECT, байты считаются на обёртке upstream
+	// (всё, что клиент отправил, проходит через Write вверх, всё ответное —
+	// через Read вниз); Close обёртки идемпотентен — двойного Close нет.
+	if p.flows != nil && !isLoopbackHost(host) {
+		h := p.flows.Start(FlowInfo{
+			Domain:  host,
+			Address: net.JoinHostPort(host, strconv.Itoa(port)),
+			Route:   RouteTunnel,
+			SrcPort: srcPortFromRemoteAddr(r.RemoteAddr),
+		})
+		up = h.WrapConn(up)
 	}
 	hj, ok := w.(http.Hijacker)
 	if !ok {
@@ -155,6 +199,7 @@ func (p *httpProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 }
 
 // pipe — слепо копирует байты в обе стороны; первое завершение закрывает оба конца.
+// Коннекты могут быть обёрнутами (countingConn): Close идемпотентен.
 func pipe(a, b net.Conn) {
 	done := make(chan struct{}, 2)
 	go func() { io.Copy(a, b); done <- struct{}{} }()
@@ -175,17 +220,30 @@ func (p *httpProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// учёт потока: домен известен из запроса; соединение(я) транспорта
+	// оборачиваем в DialContext — байты тела/ответа считаются на conn.
+	// Хендлы закрываем в конце обработки запроса (Close идемпотентен,
+	// транспорт мог закрыть conn раньше).
+	accounting := &proxyAccounting{flows: p.flows}
+	if isLoopbackHost(host) {
+		accounting.flows = nil // служебные/локальные запросы не регистрируем
+	}
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			h, pt, err := splitHostPort(addr, port)
 			if err != nil {
 				return nil, err
 			}
-			return dialSOCKS5(p.socksAddr, h, pt)
+			c, err := dialSOCKS5(p.socksAddr, h, pt)
+			if err != nil {
+				return nil, err // dial не удался — поток не регистрируем
+			}
+			return accounting.wrapConn(host, port, r, c), nil
 		},
 		DisableKeepAlives: true,
 	}
 	defer tr.CloseIdleConnections()
+	defer accounting.close()
 
 	out := r.Clone(r.Context())
 	out.RequestURI = ""
@@ -211,13 +269,60 @@ func (p *httpProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	io.Copy(w, resp.Body)
 }
 
+// proxyAccounting — учёт потоков одного запроса handleHTTP: соединения,
+// созданные транспортом, регистрируются и оборачиваются счётчиками.
+type proxyAccounting struct {
+	flows *FlowRegistry // nil → без учёта
+	mu    sync.Mutex
+	open  []*FlowHandle
+}
+
+// wrapConn — регистрирует поток (если ещё не) и оборачивает conn.
+// При DisableKeepAlives соединение одно на запрос; повторные dial (если
+// транспорт вдруг пересоединился) дают отдельный поток — тоже корректно.
+func (a *proxyAccounting) wrapConn(host string, port int, r *http.Request, c net.Conn) net.Conn {
+	if a.flows == nil {
+		return c
+	}
+	h := a.flows.Start(FlowInfo{
+		Domain:  host,
+		Address: net.JoinHostPort(host, strconv.Itoa(port)),
+		Route:   RouteTunnel,
+		SrcPort: srcPortFromRemoteAddr(r.RemoteAddr),
+	})
+	a.mu.Lock()
+	a.open = append(a.open, h)
+	a.mu.Unlock()
+	return h.WrapConn(c)
+}
+
+// close — закрывает учтённые потоки по завершении обработки запроса
+// (идемпотентно: транспорт мог закрыть conn раньше).
+func (a *proxyAccounting) close() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, h := range a.open {
+		h.Close()
+	}
+	a.open = nil
+}
+
 // serveHTTPProxy — поднимает HTTP-прокси на 127.0.0.1:HTTPPort (блокирует).
+// Здесь же — API мониторинга PAC-режима на 127.0.0.1:8767 (coverage
+// proxy-only): падение API проксирование не прерывает.
 func serveHTTPProxy(cfg *Config) error {
 	addr := fmt.Sprintf("127.0.0.1:%d", cfg.HTTPPort)
 	socksAddr := fmt.Sprintf("127.0.0.1:%d", cfg.SocksPort)
+	flows := newFlowRegistry()
+	startMonitorAPI(cfg, monitorOptions{
+		port:     monitorPortServe,
+		mode:     monitorModeServe,
+		coverage: coverageProxyOnly,
+		reg:      flows,
+	})
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           &httpProxy{socksAddr: socksAddr},
+		Handler:           &httpProxy{socksAddr: socksAddr, flows: flows},
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	log.Printf("macproxy http-proxy: %s → socks5 %s (всё через туннель)", addr, socksAddr)

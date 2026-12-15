@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeSOCKS5 — минимальный SOCKS5-сервер: no-auth handshake, парсит CONNECT,
@@ -247,4 +248,164 @@ func TestConfigHTTPPort(t *testing.T) {
 	if strings.Contains(block, "socks5h") {
 		t.Fatalf("EnvBlock не должен содержать socks5h:\n%s", block)
 	}
+}
+
+// ---- шаг 4: инструментирование прокси (реестр потоков) ----
+
+// waitFor — опрос условия (потоки закрываются асинхронно, снимок догоняет).
+func waitFor(t *testing.T, d time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("условие не выполнилось за %v: %s", d, what)
+}
+
+// findFlow — поток с данным адресом из активных и недавних (nil — нет).
+func findFlow(snap Snapshot, address string) *FlowView {
+	for i := range snap.Active {
+		if snap.Active[i].Address == address {
+			return &snap.Active[i]
+		}
+	}
+	for i := range snap.Recent {
+		if snap.Recent[i].Address == address {
+			return &snap.Recent[i]
+		}
+	}
+	return nil
+}
+
+func TestHTTPProxyConnectRegistersFlow(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok-connect")
+	}))
+	defer target.Close()
+	socksAddr, _, _ := fakeSOCKS5(t, target.Listener.Addr().String())
+	reg := newFlowRegistry()
+	proxy := httptest.NewServer(&httpProxy{socksAddr: socksAddr, flows: reg})
+	defer proxy.Close()
+
+	// сырой CONNECT, как в TestHTTPProxyConnect
+	c, err := net.Dial("tcp", proxy.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	fmt.Fprint(c, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("CONNECT: %v %v", resp, err)
+	}
+	fmt.Fprint(c, "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+	resp, err = http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "ok-connect" {
+		t.Fatalf("тело: %q", body)
+	}
+
+	// активный поток с байтами в обе стороны
+	snap := reg.Snapshot()
+	f := findFlow(snap, "example.com:443")
+	if f == nil {
+		t.Fatalf("поток не зарегистрирован: %+v", snap)
+	}
+	if f.Domain != "example.com" || string(f.Route) != "tunnel" {
+		t.Fatalf("поток: %+v", f)
+	}
+	if f.SrcPort <= 0 {
+		t.Fatalf("SrcPort не извлечён из RemoteAddr: %+v", f)
+	}
+	if f.BytesUp == 0 || f.BytesDown == 0 {
+		t.Fatalf("байты не считаются: up=%d down=%d", f.BytesUp, f.BytesDown)
+	}
+
+	// после закрытия соединения поток уходит в recent
+	c.Close()
+	waitFor(t, 2*time.Second, "поток не ушёл в recent", func() bool {
+		snap := reg.Snapshot()
+		f := findFlow(snap, "example.com:443")
+		return f != nil && f.ClosedAt != nil
+	})
+}
+
+func TestHTTPProxyAbsoluteFormRegistersFlow(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok-http")
+	}))
+	defer target.Close()
+	socksAddr, _, _ := fakeSOCKS5(t, target.Listener.Addr().String())
+	reg := newFlowRegistry()
+	proxy := httptest.NewServer(&httpProxy{socksAddr: socksAddr, flows: reg})
+	defer proxy.Close()
+
+	pu, _ := url.Parse(proxy.URL)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
+	resp, err := client.Get("http://example.com/some/path")
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	waitFor(t, 2*time.Second, "поток absolute-form не появился", func() bool {
+		f := findFlow(reg.Snapshot(), "example.com:80")
+		return f != nil && f.ClosedAt != nil
+	})
+	f := findFlow(reg.Snapshot(), "example.com:80")
+	if f.Domain != "example.com" || string(f.Route) != "tunnel" {
+		t.Fatalf("поток: %+v", f)
+	}
+	if f.SrcPort <= 0 {
+		t.Fatalf("SrcPort не извлечён: %+v", f)
+	}
+	if f.BytesUp == 0 || f.BytesDown == 0 {
+		t.Fatalf("байты не считаются: up=%d down=%d", f.BytesUp, f.BytesDown)
+	}
+}
+
+func TestHTTPProxyLocalAndErrorsNotRegistered(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "local-ok")
+	}))
+	defer target.Close()
+	socksAddr, _, _ := fakeSOCKS5(t, target.Listener.Addr().String())
+	reg := newFlowRegistry()
+	proxy := httptest.NewServer(&httpProxy{socksAddr: socksAddr, flows: reg})
+	defer proxy.Close()
+	pu, _ := url.Parse(proxy.URL)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
+
+	// локальная цель — не регистрируется
+	resp, err := client.Get("http://" + target.Listener.Addr().String() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	// socks-порт закрыт → 502, поток не регистрируется
+	deadProxy := httptest.NewServer(&httpProxy{socksAddr: "127.0.0.1:1", flows: reg})
+	defer deadProxy.Close()
+	dpu, _ := url.Parse(deadProxy.URL)
+	deadClient := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(dpu)}}
+	resp, err = deadClient.Get("http://example.com/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	waitFor(t, 2*time.Second, "реестр не опустел", func() bool {
+		snap := reg.Snapshot()
+		return len(snap.Active) == 0 && len(snap.Recent) == 0
+	})
 }

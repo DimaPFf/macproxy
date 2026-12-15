@@ -10,6 +10,8 @@
 //	tun       — foreground TUN-движок под sudo (отладка)
 //	print-pac — prints the generated PAC
 //	env       — prints `export https_proxy=...` for the shell (CLI utilities)
+//	flows     — таблица активных соединений движка (мониторинг)
+//	ui        — открыть веб-мониторинг в браузере [--no-open]
 package main
 
 import (
@@ -36,6 +38,8 @@ func usage() {
   tun         — foreground TUN-движок под sudo (VPN-режим: сплит ru/не-ru, свой DNS)
   print-pac
   env         — напечатать export-строки для шелла (eval "$(macproxy env)")
+  flows       — таблица активных соединений движка (мониторинг)
+  ui          — открыть веб-мониторинг в браузере (--no-open: только напечатать URL)
 
 Смена VPS: просто повтори install с новым --ssh-addr/--ssh-user.
 Подробности: README.md
@@ -46,7 +50,8 @@ func usage() {
 var knownCmds = map[string]bool{
 	"install": true, "uninstall": true, "status": true, "test": true,
 	"start": true, "stop": true, "restart": true, "serve": true, "tun": true,
-	"print-pac": true, "env": true, "help": true, "vpn": true,
+	"print-pac": true, "env": true, "help": true, "vpn": true, "flows": true,
+	"ui": true,
 }
 
 // subcommand — ищет подкоманду в любом месте (флаги можно писать и до неё).
@@ -100,6 +105,7 @@ func main() {
 	yes := fs.Bool("yes", false, "не спрашивать подтверждений")
 	noEnv := fs.Bool("no-env", false, "не трогать rc-файл шелла")
 	purge := fs.Bool("purge", false, "(uninstall) удалить всё: ~/.macproxy и ssh-блок")
+	noOpen := fs.Bool("no-open", false, "(ui) не открывать браузер, только напечатать URL")
 	fs.Usage = usage
 
 	// значения из ~/.macproxy/config перекрывают дефолты, флаги перекрывают config
@@ -163,6 +169,12 @@ func main() {
 	case "env":
 		must(fs.Parse(os.Args[2:]))
 		fmt.Println(macproxy.EnvBlock(cfg))
+	case "flows":
+		must(fs.Parse(os.Args[2:]))
+		dieIf(macproxy.Flows(cfg))
+	case "ui":
+		must(fs.Parse(os.Args[2:]))
+		dieIf(macproxy.UI(cfg, *noOpen))
 	default:
 		usage()
 	}

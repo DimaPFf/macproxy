@@ -63,6 +63,9 @@ type dnsForwarder struct {
 
 	mu    sync.Mutex
 	cache map[dnsKey]dnsEntry
+	// кэш «IP → домен» (A/AAAA из ответов) для мониторинга потоков:
+	// домен в снимке резолвится по IP адреса назначения на момент снимка
+	domains map[string]domainEntry
 }
 
 func newDNSForwarder(cfg *Config, table *directIPTable, resolvers []string) *dnsForwarder {
@@ -72,6 +75,7 @@ func newDNSForwarder(cfg *Config, table *directIPTable, resolvers []string) *dns
 		socksAddr: fmt.Sprintf("127.0.0.1:%d", cfg.SocksPort),
 		resolvers: resolvers,
 		cache:     map[dnsKey]dnsEntry{},
+		domains:   map[string]domainEntry{},
 	}
 	f.queryDirect = func(ctx context.Context, req *dns.Msg, server string) (*dns.Msg, error) {
 		return directExchange(ctx, req, server)
@@ -111,6 +115,7 @@ func (f *dnsForwarder) resolve(req *dns.Msg) *dns.Msg {
 	if resp == nil {
 		return dnsServfail(req)
 	}
+	f.learnDomains(resp)
 
 	f.mu.Lock()
 	if len(f.cache) > 4096 {
@@ -154,6 +159,65 @@ func (f *dnsForwarder) resolveTunnel(req *dns.Msg) *dns.Msg {
 	}
 	log.Printf("dns: туннельный резолв %s не удался", req.Question[0].Name)
 	return nil
+}
+
+// domainEntry — запись кэша «IP → домен» (для снимка потоков).
+type domainEntry struct {
+	name   string // нормализованное: lowercase, без завершающей точки
+	expiry time.Time
+}
+
+// Границы TTL кэша доменов: при отсутствии TTL в ответе — дефолт 300с.
+const (
+	domainTTLMin     = 10 * time.Second
+	domainTTLMax     = 24 * time.Hour
+	domainTTLDefault = 300 * time.Second
+)
+
+// learnDomains — A/AAAA из ответа (прямого и туннельного) в кэш «IP → домен».
+func (f *dnsForwarder) learnDomains(resp *dns.Msg) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, rr := range resp.Answer {
+		var ip string
+		switch r := rr.(type) {
+		case *dns.A:
+			ip = r.A.String()
+		case *dns.AAAA:
+			ip = r.AAAA.String()
+		default:
+			continue
+		}
+		name := strings.ToLower(strings.TrimSuffix(rr.Header().Name, "."))
+		if name == "" {
+			continue
+		}
+		ttl := time.Duration(rr.Header().Ttl) * time.Second
+		if ttl <= 0 {
+			ttl = domainTTLDefault
+		}
+		if ttl < domainTTLMin {
+			ttl = domainTTLMin
+		}
+		if ttl > domainTTLMax {
+			ttl = domainTTLMax
+		}
+		if len(f.domains) > 8192 {
+			f.domains = map[string]domainEntry{} // грубый сброс, как в основном кэше
+		}
+		f.domains[ip] = domainEntry{name: name, expiry: time.Now().Add(ttl)}
+	}
+}
+
+// LookupDomain — домен по IP из DNS-кэша; "" — если неизвестен/истёк.
+func (f *dnsForwarder) LookupDomain(ip string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	e, ok := f.domains[ip]
+	if !ok || time.Now().After(e.expiry) {
+		return ""
+	}
+	return e.name
 }
 
 // learnDirect — A/AAAA прямых ответов в таблицу direct-IP.

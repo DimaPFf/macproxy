@@ -1,0 +1,14 @@
+/* Дизайн-токены (спека: docs/monitor-spec.md, разд. 3). */
+:root {
+  --bg: #0a0e16;
+  --surface: #10151f;
+  --table-bg: #0f141e;
+  --border: rgba(255, 255, 255, 0.07);
+  --text: #e6eaf2;
+  --text-secondary: #8b95a7;
+  --accent: #3b82f6;
+  --green: #22c55e;
+  --red: #ef4444;
+  --radius: 14px;
+  --font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;
+}

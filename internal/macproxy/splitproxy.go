@@ -25,6 +25,7 @@ type splitProxy struct {
 	fwd       *dnsForwarder
 	direct    *directIPTable
 	routeOK   func(ip string) bool // есть ли host-маршрут до ip (nil → не проверять)
+	flows     *FlowRegistry        // учёт потоков для мониторинга (nil → не учитываем)
 }
 
 // registerSplitProxy регистрирует схему macproxy:// в tun2socks.
@@ -34,28 +35,55 @@ func registerSplitProxy(sp *splitProxy) {
 
 func (p *splitProxy) DialContext(ctx context.Context, md *metadata.Metadata) (net.Conn, error) {
 	// DNS-over-TCP к захардкоженным резолверам — на наш локальный DNS-сервер.
+	// Служебный DNS-трафик в таблицу потоков не попадает.
 	if md.DstPort == dnsPort {
 		return net.DialTimeout("tcp", net.JoinHostPort(tunLocalAddr, "53"), socksDialTimeout)
 	}
 	ap := md.DestinationAddrPort()
+	var route Route
+	var conn net.Conn
+	var err error
 	if p.isDirectDest(ap.Addr()) {
-		return dialDirect(ctx, "tcp", ap.String())
+		route = RouteDirect
+		conn, err = dialDirect(ctx, "tcp", ap.String())
+	} else {
+		route = RouteTunnel
+		conn, err = dialSOCKS5(p.socksAddr, ap.Addr().String(), int(ap.Port()))
 	}
-	return dialSOCKS5(p.socksAddr, ap.Addr().String(), int(ap.Port()))
+	if err != nil {
+		return nil, err // при ошибке dial поток не регистрируем
+	}
+	if p.flows != nil {
+		conn = p.flows.startConn(FlowInfo{
+			Address: ap.String(),
+			Route:   route,
+			SrcPort: int(md.SrcPort), // локальный порт клиента — процесс найдём в шаге 2
+		}, conn)
+	}
+	return conn, nil
 }
 
 func (p *splitProxy) DialUDP(md *metadata.Metadata) (net.PacketConn, error) {
+	// DNS-запросы в локальный форвардер — служебные, не учитываем.
 	if md.DstPort == dnsPort {
 		return newDNSPacketConn(p.fwd.resolve, md.UDPAddr()), nil
 	}
 	// Не-direct UDP через ssh невозможен (нет UDP ASSOCIATE), а без host-маршрута
 	// прямой диал замкнулся бы в utun. Дропаем: QUIC отвалится → TCP через туннель.
+	// Дропнутый UDP в таблицу потоков не попадает.
 	if !p.isDirectDest(md.DstIP) {
 		return nil, fmt.Errorf("udp %s: нет прямого маршрута (UDP через туннель недоступен)", md.DestinationAddress())
 	}
 	c, err := dialDirect(context.Background(), "udp", md.DestinationAddress())
 	if err != nil {
 		return nil, err
+	}
+	if p.flows != nil {
+		return p.flows.startPacketConn(FlowInfo{
+			Address: md.DestinationAddress(),
+			Route:   RouteDirect,
+			SrcPort: int(md.SrcPort),
+		}, c.(*net.UDPConn)), nil
 	}
 	return c.(*net.UDPConn), nil
 }

@@ -1,13 +1,16 @@
 package macproxy
 
 import (
+	"context"
 	"net"
 	"net/netip"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/xjasonlyu/tun2socks/v2/metadata"
 )
 
 func TestIsDirectDest(t *testing.T) {
@@ -88,4 +91,122 @@ func TestDNSPacketConn(t *testing.T) {
 	if _, _, err := c.ReadFrom(buf); err != net.ErrClosed {
 		t.Fatalf("ReadFrom после Close = %v, хочу ErrClosed", err)
 	}
+}
+
+// TestDialContextFlowRegistration — успешный dial регистрирует поток (route по
+// решению, адрес и порт клиента из метаданных), неудавшийся — не регистрирует.
+func TestDialContextFlowRegistration(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := uint16(ln.Addr().(*net.TCPAddr).Port)
+
+	table := newDirectIPTable()
+	reg := newFlowRegistry()
+	p := &splitProxy{direct: table, flows: reg}
+
+	md := &metadata.Metadata{
+		Network: metadata.TCP,
+		SrcIP:   netip.MustParseAddr("198.18.0.2"),
+		DstIP:   netip.MustParseAddr("127.0.0.1"),
+		SrcPort: 51234,
+		DstPort: port,
+	}
+	conn, err := p.DialContext(context.Background(), md)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := reg.Snapshot()
+	if len(snap.Active) != 1 {
+		t.Fatalf("активных потоков = %d, хочу 1", len(snap.Active))
+	}
+	f := snap.Active[0]
+	if f.Address != "127.0.0.1:"+itoaPort(port) || f.Route != RouteDirect {
+		t.Fatalf("поток: %+v", f)
+	}
+	reg.mu.Lock()
+	srcPort := reg.active[f.ID].SrcPort
+	reg.mu.Unlock()
+	if srcPort != 51234 {
+		t.Fatalf("порт клиента = %d, хочу 51234", srcPort)
+	}
+	// закрытие соединения — поток уходит в recent
+	_ = conn.Close()
+	if snap := reg.Snapshot(); len(snap.Active) != 0 || len(snap.Recent) != 1 {
+		t.Fatalf("после Close: active=%d recent=%d, хочу 0/1", len(snap.Active), len(snap.Recent))
+	}
+
+	// dial в закрытый порт — ошибки, потока нет
+	md.DstPort = 1
+	if _, err := p.DialContext(context.Background(), md); err == nil {
+		t.Fatal("ожидалась ошибка dial")
+	}
+	if snap := reg.Snapshot(); len(snap.Active) != 0 || len(snap.Recent) != 1 {
+		t.Fatalf("после ошибочного dial: active=%d recent=%d, хочу 0/1", len(snap.Active), len(snap.Recent))
+	}
+}
+
+// TestDialUDPFlowRegistration — direct-UDP учитываем, DNS:53 и дропнутый
+// не-direct UDP — нет.
+func TestDialUDPFlowRegistration(t *testing.T) {
+	cfg := DefaultConfig()
+	table := newDirectIPTable()
+	reg := newFlowRegistry()
+	p := &splitProxy{direct: table, flows: reg, fwd: newDNSForwarder(cfg, table, []string{"192.168.3.1"})}
+
+	// DNS-поток в локальный форвардер — не регистрируем
+	md := &metadata.Metadata{
+		Network: metadata.UDP,
+		DstIP:   netip.MustParseAddr("8.8.8.8"),
+		DstPort: 53,
+		SrcPort: 40000,
+	}
+	pc, err := p.DialUDP(md)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = pc.Close()
+	if snap := reg.Snapshot(); len(snap.Active) != 0 {
+		t.Fatalf("DNS-поток не должен регистрироваться: active=%d", len(snap.Active))
+	}
+
+	// не-direct UDP дропается — не регистрируем
+	md = &metadata.Metadata{Network: metadata.UDP, DstIP: netip.MustParseAddr("8.8.8.8"), DstPort: 443, SrcPort: 40000}
+	if _, err := p.DialUDP(md); err == nil {
+		t.Fatal("ожидалась ошибка дропа не-direct UDP")
+	}
+	if snap := reg.Snapshot(); len(snap.Active) != 0 {
+		t.Fatalf("дропнутый UDP не должен регистрироваться: active=%d", len(snap.Active))
+	}
+
+	// direct-UDP (loopback) — регистрируем с маршрутом direct
+	md = &metadata.Metadata{Network: metadata.UDP, DstIP: netip.MustParseAddr("127.0.0.1"), DstPort: 5353, SrcPort: 40001}
+	pc, err = p.DialUDP(md)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := reg.Snapshot()
+	if len(snap.Active) != 1 {
+		t.Fatalf("active=%d, хочу 1", len(snap.Active))
+	}
+	f := snap.Active[0]
+	if f.Address != "127.0.0.1:5353" || f.Route != RouteDirect {
+		t.Fatalf("UDP-поток: %+v", f)
+	}
+	reg.mu.Lock()
+	srcPort := reg.active[f.ID].SrcPort
+	reg.mu.Unlock()
+	if srcPort != 40001 {
+		t.Fatalf("порт клиента = %d, хочу 40001", srcPort)
+	}
+	_ = pc.Close()
+	if snap := reg.Snapshot(); len(snap.Active) != 0 || len(snap.Recent) != 1 {
+		t.Fatalf("после Close: active=%d recent=%d, хочу 0/1", len(snap.Active), len(snap.Recent))
+	}
+}
+
+func itoaPort(port uint16) string {
+	return strconv.Itoa(int(port))
 }
